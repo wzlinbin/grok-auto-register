@@ -111,6 +111,7 @@ cp config.example.json config.json
 | `grok2api_auto_add_remote` | 是否写入远端 grok2api |
 | `grok2api_remote_base` | 远端 grok2api 地址，可填站点根地址或 `/admin/api` 管理 API 地址 |
 | `grok2api_remote_app_key` | 远端 grok2api app key |
+| `grok2api_remote_username` | grok2api v3 管理员用户名，默认 `admin` |
 | `concurrent_count` | 并发 worker 数；`1` 为单浏览器顺序注册，`>1` 为多浏览器并发 |
 | `browser_restart_every` | 额外周期重启提示间隔（账号数）；**每个账号结束后仍会完整重启浏览器**，避免会话残留 |
 | `cpa_export_enabled` | 是否在注册成功后导出 CPA xAI 凭证 |
@@ -193,6 +194,11 @@ python cf_mail_debug.py --api-base "https://你的-worker-api-域名" --auth-mod
 ```
 
 程序会优先尝试 `/tokens/add`，并兼容 `/admin/api/tokens/add`；旧版全量保存接口也会兼容 `/tokens` 和 `/admin/api/tokens`。
+
+对于 grok2api v3，程序会自动使用 `/api/admin/v1/auth/login` 登录，通过
+`/api/admin/v1/accounts/web/import` 导入 Grok Web SSO，再调用
+`/api/admin/v1/accounts/web/convert-to-build` 将本次导入的账号转换到 Grok Build 池。此时
+`grok2api_remote_app_key` 填写 v3 管理员密码，`grok2api_remote_username` 默认使用 `admin`。
 
 `config.json` 包含个人配置和密钥，不要提交到 Git。
 

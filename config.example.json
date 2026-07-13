@@ -17,6 +17,7 @@
   "grok2api_auto_add_remote": false,
   "grok2api_remote_base": "",
   "grok2api_remote_app_key": "",
+  "grok2api_remote_username": "admin",
   "defaultDomains": "example.com",
   "email_provider": "cloudflare",
   "yyds_api_key": "",

@@ -20,12 +20,13 @@ import random
 import re
 import string
 import json
+import hashlib
 
 os.environ.setdefault("TK_SILENCE_DEPRECATION", "1")
 
 from DrissionPage import Chromium, ChromiumOptions
 from DrissionPage.errors import PageDisconnectedError
-from curl_cffi import requests
+from curl_cffi import CurlMime, requests
 
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -58,6 +59,7 @@ DEFAULT_CONFIG = {
     "grok2api_auto_add_remote": False,
     "grok2api_remote_base": "",
     "grok2api_remote_app_key": "",
+    "grok2api_remote_username": "admin",
     "cpa_export_enabled": True,
     "cpa_auth_dir": "cpa_auths",
     "cpa_proxy": "",
@@ -518,6 +520,160 @@ def get_grok2api_remote_api_bases(base):
     return unique
 
 
+def _parse_grok2api_v3_sse(body):
+    """Return the final v3 account-import event from an SSE response."""
+    event_name = ""
+    data_lines = []
+    events = []
+
+    def flush_event():
+        nonlocal event_name, data_lines
+        if event_name or data_lines:
+            raw_data = "\n".join(data_lines).strip()
+            payload = {}
+            if raw_data:
+                try:
+                    payload = json.loads(raw_data)
+                except Exception:
+                    payload = {"message": raw_data}
+            events.append((event_name or "message", payload))
+        event_name = ""
+        data_lines = []
+
+    for line in str(body or "").splitlines():
+        if not line.strip():
+            flush_event()
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    flush_event()
+
+    for name, payload in reversed(events):
+        if name == "error":
+            raise RuntimeError(payload.get("message") or payload.get("code") or "v3 导入失败")
+        if name == "complete":
+            return payload
+    raise RuntimeError("grok2api v3 导入响应缺少 complete 事件")
+
+
+def add_token_to_grok2api_v3(base, password, token, email="", log_callback=None):
+    """Import one Grok Web SSO token through the grok2api v3 admin API.
+
+    Returns None when the target is not a v3 server so callers can fall back to
+    the legacy app_key API. Authentication and import failures are raised.
+    """
+    username = str(config.get("grok2api_remote_username", "admin") or "admin").strip() or "admin"
+    login_url = f"{base.rstrip('/')}/api/admin/v1/auth/login"
+    login_response = http_post(
+        login_url,
+        headers={"Content-Type": "application/json"},
+        json={"username": username, "password": password},
+        timeout=30,
+        proxies={},
+    )
+    if login_response.status_code in (404, 405):
+        return None
+    try:
+        login_payload = login_response.json()
+    except Exception:
+        login_payload = {}
+    if login_response.status_code >= 400:
+        error = login_payload.get("error", {}) if isinstance(login_payload, dict) else {}
+        raise RuntimeError(
+            f"grok2api v3 管理员登录失败 HTTP {login_response.status_code}: "
+            f"{error.get('message') or error.get('code') or login_response.text[:200]}"
+        )
+    access_token = (
+        ((login_payload.get("data") or {}).get("tokens") or {}).get("accessToken")
+        if isinstance(login_payload, dict)
+        else ""
+    )
+    if not access_token:
+        raise RuntimeError("grok2api v3 登录响应缺少 accessToken")
+
+    multipart = CurlMime()
+    multipart.addpart(
+        name="files",
+        filename=f"{email or 'auto-register'}.txt",
+        content_type="text/plain",
+        data=token.encode("utf-8"),
+    )
+    try:
+        import_response = http_post(
+            f"{base.rstrip('/')}/api/admin/v1/accounts/web/import",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "text/event-stream"},
+            multipart=multipart,
+            timeout=180,
+            proxies={},
+        )
+    finally:
+        multipart.close()
+    if import_response.status_code >= 400:
+        raise RuntimeError(
+            f"grok2api v3 导入失败 HTTP {import_response.status_code}: {import_response.text[:300]}"
+        )
+    result = _parse_grok2api_v3_sse(import_response.text)
+    created = int(result.get("created", 0) or 0)
+    updated = int(result.get("updated", 0) or 0)
+    if created + updated <= 0:
+        raise RuntimeError(f"grok2api v3 未写入账号: {result}")
+
+    web_name = f"Grok Web {hashlib.sha256(token.encode('utf-8')).hexdigest()[:8]}"
+    list_response = http_get(
+        f"{base.rstrip('/')}/api/admin/v1/accounts",
+        headers={"Authorization": f"Bearer {access_token}"},
+        params={"provider": "grok_web", "search": web_name, "page": 1, "pageSize": 20},
+        timeout=30,
+        proxies={},
+    )
+    if list_response.status_code >= 400:
+        raise RuntimeError(
+            f"grok2api v3 查询 Web 账号失败 HTTP {list_response.status_code}: {list_response.text[:300]}"
+        )
+    try:
+        list_payload = list_response.json()
+    except Exception as exc:
+        raise RuntimeError(f"grok2api v3 查询 Web 账号返回非 JSON: {exc}")
+    items = ((list_payload.get("data") or {}).get("items") or []) if isinstance(list_payload, dict) else []
+    web_account = next(
+        (item for item in items if item.get("provider") == "grok_web" and item.get("name") == web_name),
+        None,
+    )
+    web_account_id = str((web_account or {}).get("id") or "").strip()
+    if not web_account_id:
+        raise RuntimeError(f"grok2api v3 导入后未找到待转换账号: {web_name}")
+
+    convert_response = http_post(
+        f"{base.rstrip('/')}/api/admin/v1/accounts/web/convert-to-build",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+        },
+        json={"ids": [web_account_id]},
+        timeout=300,
+        proxies={},
+    )
+    if convert_response.status_code >= 400:
+        raise RuntimeError(
+            f"grok2api v3 转换 Build 失败 HTTP {convert_response.status_code}: {convert_response.text[:300]}"
+        )
+    conversion = _parse_grok2api_v3_sse(convert_response.text)
+    converted = sum(int(conversion.get(key, 0) or 0) for key in ("created", "linked", "skipped"))
+    failed = int(conversion.get("failed", 0) or 0)
+    if converted <= 0 or failed > 0:
+        raise RuntimeError(f"grok2api v3 未成功转换为 Build 账号: {conversion}")
+    if log_callback:
+        log_callback(
+            f"[+] 已写入 grok2api v3 Build 池: created={int(conversion.get('created', 0) or 0)}, "
+            f"linked={int(conversion.get('linked', 0) or 0)}, skipped={int(conversion.get('skipped', 0) or 0)}, "
+            f"synced={int(conversion.get('synced', 0) or 0)}, "
+            f"syncFailed={int(conversion.get('syncFailed', 0) or 0)}"
+        )
+    return True
+
+
 def add_token_to_grok2api_remote_pool(raw_token, email="", log_callback=None):
     token = _normalize_sso_token(raw_token)
     if not token:
@@ -529,6 +685,9 @@ def add_token_to_grok2api_remote_pool(raw_token, email="", log_callback=None):
         if log_callback:
             log_callback("[Debug] grok2api 远端未配置 base/app_key，跳过")
         return False
+    v3_result = add_token_to_grok2api_v3(base, app_key, token, email=email, log_callback=log_callback)
+    if v3_result is not None:
+        return v3_result
     headers = {"Content-Type": "application/json"}
     query = {"app_key": app_key}
     pool_map = {"ssoBasic": "basic", "ssoSuper": "super"}
@@ -3253,7 +3412,7 @@ class GrokRegisterGUI:
         self.grok2api_remote_base_entry = tk_entry(config_frame, textvariable=self.grok2api_remote_base_var, width=72)
         add_field(self.grok2api_remote_base_entry, 8, 1, columnspan=3)
 
-        add_label(9, 0, "grok2api 远端 app_key:")
+        add_label(9, 0, "grok2api app_key / v3 管理密码:")
         self.grok2api_remote_key_var = tk.StringVar(value=str(config.get("grok2api_remote_app_key", "")))
         self.grok2api_remote_key_entry = tk_entry(config_frame, textvariable=self.grok2api_remote_key_var, width=72)
         add_field(self.grok2api_remote_key_entry, 9, 1, columnspan=3)
